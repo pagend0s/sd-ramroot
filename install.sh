@@ -10,7 +10,7 @@ root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 DEPENDENCIES=(tar pv rsync util-linux e2fsprogs)
 
-for pkg in "$(DEPENDENCIES[@])"; do
+for pkg in "${DEPENDENCIES[@]}"; do
     if ! pacman -Q "$pkg" &>/dev/null; then
         echo "Missing dependency: $pkg"
         pacman -S --needed --noconfirm "$pkg"
