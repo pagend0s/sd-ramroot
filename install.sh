@@ -8,6 +8,17 @@ fi
 
 root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
+DEPENDENCIES=(tar pv rsync util-linux e2fsprogs)
+
+for pkg in "$(DEPENDENCIES[@])"; do
+    if ! pacman -Q "$pkg" &>/dev/null; then
+        echo "Missing dependency: $pkg"
+        pacman -S --needed --noconfirm "$pkg"
+    else
+        echo "Dependency OK: $pkg"
+    fi
+done
+
 chmod +x "$root_dir/usr/lib/initcpio/install/sd-ramroot"
 chmod +x "$root_dir/usr/lib/sd-ramroot/sd-ramroot"
 chmod +x "$root_dir/usr/lib/systemd/system/sd-ramroot.service"
@@ -69,10 +80,4 @@ systemctl enable sd-ramroot
 
 cat <<'EOF'
 Installed sd-ramroot.
-
-Next steps:
-1. Add sd-ramroot after systemd in HOOKS in /etc/mkinitcpio.conf.
-2. Run: mkinitcpio -P
-3. Add rd.sd-ramroot=1 only to a separate test GRUB entry.
-4. Keep a normal GRUB entry without that parameter.
 EOF
