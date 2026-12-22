@@ -8,6 +8,11 @@ fi
 
 root_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
+chmod +x "$root_dir/usr/lib/initcpio/install/sd-ramroot"
+chmod +x "$root_dir/usr/lib/sd-ramroot/sd-ramroot"
+chmod +x "$root_dir/usr/lib/systemd/system/sd-ramroot.service"
+chmod +x "$root_dir/etc/grub.d/40_sd_ramroot"
+
 install -Dm755 "$root_dir/usr/lib/initcpio/install/sd-ramroot" /usr/lib/initcpio/install/sd-ramroot
 install -Dm755 "$root_dir/usr/lib/sd-ramroot/sd-ramroot" /usr/lib/sd-ramroot/sd-ramroot
 install -Dm644 "$root_dir/usr/lib/systemd/system/sd-ramroot.service" /usr/lib/systemd/system/sd-ramroot.service
