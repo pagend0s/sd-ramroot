@@ -1,0 +1,338 @@
+#!/usr/bin/bash
+
+# sd-ramroot - copy the initrd-mounted root filesystem to a dynamically
+# allocated zram block device before systemd performs switch-root.
+#
+# Intended execution environment: systemd-based mkinitcpio initramfs.
+# Required kernel command line parameter is enforced by the unit:
+#   rd.sd-ramroot=1
+
+readonly CONFIG_FILE="/etc/sd-ramroot.conf"
+readonly SOURCE_ROOT="/sysroot"
+readonly RUNTIME_DIR="/run/sd-ramroot"
+readonly OLD_ROOT="${RUNTIME_DIR}/old-root"
+readonly NEW_ROOT="${RUNTIME_DIR}/new-root"
+readonly STATE_FILE="${RUNTIME_DIR}/state"
+
+# Defaults. Values may be overridden by /etc/sd-ramroot.conf.
+compression_algorithm="zstd"
+filesystem_overhead_percent="20"
+filesystem_free_mib="512"
+minimum_available_ram_mib="1024"
+maximum_ram_percent="80"
+filesystem_label="RAMROOT"
+show_progress="yes"
+comment_root_fstab="yes"
+
+zram_id=""
+zram_sysfs=""
+zram_device=""
+zram_created="no"
+zram_mounted="no"
+root_replacement_started="no"
+root_replacement_complete="no"
+
+log() {
+    printf 'sd-ramroot: %s\n' "$*"
+}
+
+write_state() {
+    printf '%s\n' "$*" > "$STATE_FILE" 2>/dev/null || true
+}
+
+fail() {
+    log "ERROR: $*"
+    write_state "failed: $*"
+    exit 1
+}
+
+is_uint() {
+    [[ ${1:-} =~ ^[0-9]+$ ]]
+}
+
+read_config() {
+    local line key value
+
+    [[ -r "$CONFIG_FILE" ]] || {
+        log "Configuration file $CONFIG_FILE is not present; using defaults"
+        return 0
+    }
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*$ ]] && continue
+        [[ $line =~ ^[[:space:]]*# ]] && continue
+        [[ $line == *=* ]] || {
+            log "Ignoring malformed configuration line: $line"
+            continue
+        }
+
+        key=${line%%=*}
+        value=${line#*=}
+        key=${key//[[:space:]]/}
+        value=${value#"${value%%[![:space:]]*}"}
+        value=${value%"${value##*[![:space:]]}"}
+
+        case "$key" in
+            compression_algorithm|filesystem_overhead_percent|filesystem_free_mib|minimum_available_ram_mib|maximum_ram_percent|filesystem_label|show_progress|comment_root_fstab)
+                printf -v "$key" '%s' "$value"
+                ;;
+            *)
+                log "Ignoring unknown configuration key: $key"
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
+validate_config() {
+    is_uint "$filesystem_overhead_percent" || fail 'filesystem_overhead_percent must be an unsigned integer'
+    is_uint "$filesystem_free_mib" || fail 'filesystem_free_mib must be an unsigned integer'
+    is_uint "$minimum_available_ram_mib" || fail 'minimum_available_ram_mib must be an unsigned integer'
+    is_uint "$maximum_ram_percent" || fail 'maximum_ram_percent must be an unsigned integer'
+
+    (( maximum_ram_percent >= 1 && maximum_ram_percent <= 100 )) || \
+        fail 'maximum_ram_percent must be between 1 and 100'
+
+    [[ $show_progress == yes || $show_progress == no ]] || \
+        fail 'show_progress must be yes or no'
+
+    [[ $comment_root_fstab == yes || $comment_root_fstab == no ]] || \
+        fail 'comment_root_fstab must be yes or no'
+
+    [[ $compression_algorithm =~ ^[A-Za-z0-9_-]+$ ]] || \
+        fail 'compression_algorithm contains unsupported characters'
+
+    [[ $filesystem_label =~ ^[A-Za-z0-9_.-]+$ ]] || \
+        fail 'filesystem_label contains unsupported characters'
+}
+
+cleanup_on_error() {
+    local status=$?
+
+    (( status == 0 )) && return 0
+
+    log "Cleanup after failure (status $status)"
+
+    if [[ $root_replacement_complete == yes ]]; then
+        log 'Root replacement already completed; leaving the active zram root intact'
+        return 0
+    fi
+
+    if [[ $root_replacement_started == yes ]]; then
+        log 'Root replacement started but did not complete; emergency recovery is required'
+        return 0
+    fi
+
+    if [[ $zram_mounted == yes ]] && mountpoint -q "$NEW_ROOT"; then
+        umount "$NEW_ROOT" 2>/dev/null || true
+        zram_mounted="no"
+    fi
+
+    if [[ -n $zram_sysfs && -w ${zram_sysfs}/reset ]]; then
+        printf '1\n' > "${zram_sysfs}/reset" 2>/dev/null || true
+    fi
+
+    if [[ -n $zram_device && -e $zram_device ]]; then
+        rm -f "$zram_device" 2>/dev/null || true
+    fi
+
+    if [[ $zram_created == yes && -n $zram_id && -w /sys/class/zram-control/hot_remove ]]; then
+        printf '%s\n' "$zram_id" > /sys/class/zram-control/hot_remove 2>/dev/null || true
+    fi
+
+    log 'Original /sysroot remains untouched'
+}
+trap cleanup_on_error EXIT
+
+mkdir -p "$RUNTIME_DIR" "$OLD_ROOT" "$NEW_ROOT"
+write_state 'starting'
+
+read_config
+validate_config
+
+# Match the exact mount point, not merely the filesystem containing the path.
+findmnt -rn --mountpoint "$SOURCE_ROOT" >/dev/null 2>&1 || \
+    fail "$SOURCE_ROOT is not a mounted filesystem"
+
+source_device=$(findmnt -rn -o SOURCE --mountpoint "$SOURCE_ROOT")
+source_fstype=$(findmnt -rn -o FSTYPE --mountpoint "$SOURCE_ROOT")
+
+[[ -n $source_device && $source_device != rootfs ]] || \
+    fail "$SOURCE_ROOT unexpectedly resolves to the initramfs rootfs"
+
+[[ -d ${SOURCE_ROOT}/etc ]] || fail "$SOURCE_ROOT/etc is missing"
+[[ -d ${SOURCE_ROOT}/usr ]] || fail "$SOURCE_ROOT/usr is missing"
+
+log "Source root: $SOURCE_ROOT from $source_device ($source_fstype)"
+
+mem_available_kib=$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)
+is_uint "$mem_available_kib" || fail 'cannot determine MemAvailable'
+mem_available_bytes=$((mem_available_kib * 1024))
+minimum_available_bytes=$((minimum_available_ram_mib * 1024 * 1024))
+
+used_bytes=$(du -sx --block-size=1 "$SOURCE_ROOT" | awk 'NR == 1 { print $1 }')
+is_uint "$used_bytes" || fail 'cannot determine used root filesystem size'
+
+overhead_bytes=$((used_bytes * filesystem_overhead_percent / 100))
+free_bytes=$((filesystem_free_mib * 1024 * 1024))
+zram_size_bytes=$((used_bytes + overhead_bytes + free_bytes))
+max_allowed_bytes=$((mem_available_bytes * maximum_ram_percent / 100))
+required_available_bytes=$((zram_size_bytes + minimum_available_bytes))
+
+log "Used root data: $((used_bytes / 1024 / 1024)) MiB"
+log "Calculated zram logical size: $((zram_size_bytes / 1024 / 1024)) MiB"
+log "MemAvailable before copy: $((mem_available_bytes / 1024 / 1024)) MiB"
+
+(( zram_size_bytes <= max_allowed_bytes )) || \
+    fail 'calculated zram size exceeds maximum_ram_percent of MemAvailable'
+
+(( required_available_bytes <= mem_available_bytes )) || \
+    fail 'not enough available RAM while preserving minimum_available_ram_mib'
+
+log 'Loading zram kernel module'
+modprobe zram || fail 'cannot load the zram kernel module'
+
+[[ -r /sys/class/zram-control/hot_add ]] || \
+    fail 'zram hot-add interface is unavailable'
+
+# hot_add allocates a new kernel device and returns its numeric ID.
+log 'Allocating a new zram device through zram-control'
+zram_id=$(cat /sys/class/zram-control/hot_add) || \
+    fail 'cannot allocate a new zram device'
+
+is_uint "$zram_id" || \
+    fail "invalid zram device ID returned by hot_add: $zram_id"
+
+zram_created="yes"
+zram_sysfs="/sys/block/zram${zram_id}"
+zram_device="/dev/zram${zram_id}"
+
+log "Allocated kernel device zram${zram_id}"
+
+for ((attempt = 1; attempt <= 100; attempt++)); do
+    [[ -r ${zram_sysfs}/dev ]] && break
+    sleep 0.05
+done
+
+[[ -r ${zram_sysfs}/dev ]] || \
+    fail "${zram_sysfs}/dev was not created"
+
+zram_device_number=$(cat "${zram_sysfs}/dev")
+[[ $zram_device_number =~ ^[0-9]+:[0-9]+$ ]] || \
+    fail "invalid device number returned for zram${zram_id}: $zram_device_number"
+
+IFS=: read -r zram_major zram_minor <<< "$zram_device_number"
+log "Kernel reports zram${zram_id} as device $zram_device_number"
+
+[[ -r ${zram_sysfs}/comp_algorithm ]] || \
+    fail "${zram_sysfs}/comp_algorithm is unavailable"
+
+available_algorithms=$(cat "${zram_sysfs}/comp_algorithm")
+log "Available compression algorithms: $available_algorithms"
+
+grep -qw "$compression_algorithm" "${zram_sysfs}/comp_algorithm" || \
+    fail "compression algorithm $compression_algorithm is not supported"
+
+log "Selecting compression algorithm: $compression_algorithm"
+printf '%s\n' "$compression_algorithm" > "${zram_sysfs}/comp_algorithm" || \
+    fail "cannot select compression algorithm $compression_algorithm"
+
+log "Setting zram logical size to $((zram_size_bytes / 1024 / 1024)) MiB"
+printf '%s\n' "$zram_size_bytes" > "${zram_sysfs}/disksize" || \
+    fail 'cannot set zram disksize'
+
+configured_zram_size=$(cat "${zram_sysfs}/disksize")
+is_uint "$configured_zram_size" || fail 'kernel returned an invalid zram disksize'
+(( configured_zram_size > 0 )) || fail 'zram disksize remains zero'
+
+# devtmpfs/udev may create the node. If it does not, create it from the exact
+# kernel-provided major and minor numbers.
+for ((attempt = 1; attempt <= 40; attempt++)); do
+    [[ -b $zram_device ]] && break
+    sleep 0.05
+done
+
+if [[ ! -b $zram_device ]]; then
+    log "Creating $zram_device with major $zram_major and minor $zram_minor"
+    rm -f "$zram_device"
+    mknod "$zram_device" b "$zram_major" "$zram_minor" || \
+        fail "cannot create $zram_device"
+    chmod 0600 "$zram_device" || \
+        fail "cannot set permissions on $zram_device"
+fi
+
+[[ -b $zram_device ]] || fail "$zram_device is not a block device"
+[[ -r ${zram_sysfs}/dev ]] || fail "kernel device zram${zram_id} disappeared"
+[[ $(cat "${zram_sysfs}/dev") == "$zram_device_number" ]] || \
+    fail 'zram device number changed unexpectedly'
+
+log "Zram device is ready: $zram_device ($zram_device_number), size $((configured_zram_size / 1024 / 1024)) MiB"
+
+log "Creating ext4 filesystem on $zram_device"
+mkfs.ext4 -q -F -m 0 -O '^has_journal' -L "$filesystem_label" "$zram_device" || \
+    fail "cannot create ext4 filesystem on $zram_device"
+
+mount -t ext4 -o rw,noatime,discard "$zram_device" "$NEW_ROOT" || \
+    fail "cannot mount $zram_device on $NEW_ROOT"
+zram_mounted="yes"
+
+######################################################################
+#rsync_options=(-aHAXx --numeric-ids)
+#if [[ $show_progress == yes ]]; then
+#    rsync_options+=(--info=progress2)
+#fi
+
+log "Copying $SOURCE_ROOT to $zram_device"
+#rsync -ah -W "${SOURCE_ROOT}/." "${NEW_ROOT}/" --info=progress2  || fail 'rsync failed while copying the root filesystem'
+######################################################################
+
+tar --warning=no-all --one-file-system --acls --xattrs -C "$SOURCE_ROOT" -cf - . | pv -f -pterb -s "$used_bytes" 2>/dev/console |  tar --warning=no-all  --acls --xattrs -C "$NEW_ROOT" -xf -
+
+#cp -a "$SOURCE_ROOT/." "$NEW_ROOT/"
+
+# Prevent the copied system from trying to mount the original root over the
+# active zram root. This only modifies the in-RAM copy.
+if [[ $comment_root_fstab == yes && -f ${NEW_ROOT}/etc/fstab ]]; then
+    sed -Ei \
+        '/^[[:space:]]*#/! s|^([^[:space:]]+[[:space:]]+/[[:space:]]+.*)$|# sd-ramroot source root disabled: \1|' \
+        "${NEW_ROOT}/etc/fstab"
+fi
+
+#sync -f "$NEW_ROOT" 2>/dev/null || true
+
+log 'Preparing private mount propagation for root replacement'
+
+findmnt -o TARGET,PROPAGATION / || true
+findmnt -o TARGET,PROPAGATION "$SOURCE_ROOT" || true
+findmnt -o TARGET,PROPAGATION "$NEW_ROOT" || true
+
+# mount --move is forbidden when the source mount resides below a shared
+# parent. This change affects only the current initramfs mount namespace.
+mount --make-rprivate / ||
+    fail 'cannot make the initramfs mount tree private'
+
+log 'Replacing /sysroot with the zram root'
+root_replacement_started="yes"
+
+mount --move "$SOURCE_ROOT" "$OLD_ROOT" ||
+    fail "cannot move the original root to $OLD_ROOT"
+
+mount --move "$NEW_ROOT" "$SOURCE_ROOT" ||
+    fail "cannot move the zram root to $SOURCE_ROOT"
+
+zram_mounted="no"
+root_replacement_complete="yes"
+
+
+# The old root is no longer required. Try a normal unmount first. A lazy
+# unmount is acceptable here only after the replacement has completed.
+if ! umount "$OLD_ROOT"; then
+    log 'Normal unmount of the original root failed; using lazy unmount'
+    umount -l "$OLD_ROOT" || fail 'cannot detach the original root'
+fi
+
+write_state "active $zram_device"
+log "Root filesystem is ready on $zram_device"
+
+trap - EXIT
+exit 0

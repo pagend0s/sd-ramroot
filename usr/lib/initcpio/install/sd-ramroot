@@ -1,0 +1,47 @@
+#!/usr/bin/bash
+
+build() {
+    add_module zram
+    add_module ext4
+    add_binary /usr/bin/bash
+    add_binary /usr/bin/udevadm
+    add_binary /usr/bin/mknod
+    add_binary /usr/bin/chmod
+    add_binary /usr/bin/sleep
+    add_binary /usr/bin/tr
+
+    add_binary /usr/bin/stat
+    add_binary /usr/bin/rm
+    add_binary /usr/bin/cat
+
+    add_binary /usr/bin/dd
+    add_binary /usr/bin/tar
+    add_binary /usr/bin/pv
+
+    add_binary /usr/bin/rsync
+    add_binary /usr/bin/zramctl
+    add_binary /usr/bin/mkfs.ext4
+    add_binary /usr/bin/du
+    add_binary /usr/bin/awk
+    add_binary /usr/bin/sed
+    add_binary /usr/bin/findmnt
+    add_binary /usr/bin/mount
+    add_binary /usr/bin/umount
+    add_binary /usr/bin/modprobe
+    add_binary /usr/bin/sync
+
+    add_file /etc/sd-ramroot.conf
+    add_file /usr/lib/sd-ramroot/sd-ramroot
+    add_file /usr/share/doc/sd-ramroot/README.md
+
+    add_systemd_unit sd-ramroot.service
+    add_symlink "/usr/lib/systemd/system/initrd-root.target.wants/sd-ramroot.service" "../sd-ramroot.service"
+}
+
+help() {
+    cat <<'EOF'
+Adds an opt-in systemd initrd service that copies the mounted root filesystem
+to an ext4 filesystem on zram before switch-root. Enable at boot with the kernel
+parameter rd.sd-ramroot=1.
+EOF
+}

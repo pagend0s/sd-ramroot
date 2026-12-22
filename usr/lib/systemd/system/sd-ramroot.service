@@ -1,0 +1,27 @@
+
+[Unit]
+Description=Copy root filesystem to zram before switch-root
+Documentation=file:/usr/share/doc/sd-ramroot/README.md
+DefaultDependencies=no
+ConditionKernelCommandLine=rd.sd-ramroot=1
+#Requires=sysroot.mount
+
+After=initrd-root-fs.target
+Before=initrd-switch-root.service
+
+#Conflicts=shutdown.target
+#OnFailure=emergency.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /usr/lib/sd-ramroot/sd-ramroot
+RemainAfterExit=yes
+TimeoutStartSec=0
+StandardOutput=journal+console
+StandardError=journal
+#StandardOutput=journal+console
+#StandardError=journal+console
+
+
+[Install]
+WantedBy=initrd-switch-root.target

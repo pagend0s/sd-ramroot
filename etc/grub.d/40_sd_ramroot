@@ -1,0 +1,9 @@
+#!/bin/bash
+exec tail -n +3 $0
+
+menuentry 'Arch Linux - systemd RAM root (experimental)' {
+	echo	'Loading Linux linux ...'
+	linux	/boot/vmlinuz-linux root=UUID=root_UUID rw rd.sd-ramroot=1 systemd.show_status=0 rd.systemd.show_status=0
+	echo	'Loading initial ramdisk ...'
+	initrd	/boot/initramfs-linux.img
+}
