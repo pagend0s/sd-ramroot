@@ -2,6 +2,8 @@
 
 **Boot Arch Linux into a compressed RAM-backed root filesystem, before the real system starts.**
 
+`A quick look at how the concept works:` https://www.youtube.com/watch?v=LZBQwwqR4RI 
+
 `sd-ramroot` is an **experimental** boot-time project for Arch Linux using **mkinitcpio + systemd in the initramfs**. Instead of continuing to boot directly from the original disk-backed root, it copies the already-mounted root filesystem into an **ext4 filesystem on zram**, moves that filesystem into `/sysroot`, and lets systemd perform its normal `switch-root`.
 
 The result is an Arch Linux root filesystem running from a compressed, volatile RAM-backed block device.
